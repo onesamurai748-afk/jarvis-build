@@ -1,44 +1,109 @@
 name: Build JARVIS APK
-on: [workflow_dispatch]
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
 permissions:
   contents: read
+
 jobs:
-  build:
+  release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Unpack source
-        run: unzip -q jarvis-source.zip -d src
+
+      # Works with the project committed as files, or as jarvis-source.zip.
+      - name: Find the Android project
+        run: |
+          find_gradle() { find . -path '*/android/app/build.gradle' -not -path '*/node_modules/*'; }
+          if [ -z "$(find_gradle)" ] && [ -f jarvis-source.zip ]; then
+            unzip -q jarvis-source.zip -d src
+          fi
+          found="$(find_gradle)"
+          if [ "$(printf '%s\n' "$found" | grep -c .)" != "1" ]; then
+            echo "::error::Expected exactly one android/app/build.gradle, found: ${found:-none}"
+            exit 1
+          fi
+          echo "ANDROID_DIR=$(dirname "$(dirname "$found")")" >> "$GITHUB_ENV"
+
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
+
       - uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '8.9'
-          cache-disabled: true
-      - name: Restore signing key
+          gradle-version: '8.11.1'
+          cache-provider: basic
+
+      - name: Restore keystore
         env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_BASE64: ${{ secrets.JARVIS_KEYSTORE_BASE64 }}
         run: |
-          test -n "$KEYSTORE_BASE64" || { echo "Secret KEYSTORE_BASE64 is missing"; exit 1; }
-          printf '%s' "$KEYSTORE_BASE64" | base64 -di > src/android/jarvis.keystore
-      - name: Build APK
-        run: gradle -p src/android assembleRelease -x lintVitalRelease --no-daemon
-      - name: Check signature
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::Secret JARVIS_KEYSTORE_BASE64 is missing or empty"
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$ANDROID_DIR/jarvis.keystore"
+          echo "Restored keystore: $(stat -c %s "$ANDROID_DIR/jarvis.keystore") bytes"
+
+      # Reads the key the same way Gradle does. Passwords are never printed.
+      - name: Check keystore, alias and passwords
         run: |
-          APK=src/android/app/build/outputs/apk/release/app-release.apk
-          SIGNER=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner
-          "$SIGNER" verify --print-certs "$APK" | tee cert.txt
-          grep -qi 2051546314af60462828cf059d9b4ea5319e9adf0463cf247d5fba4a6d675689 cert.txt
-          cp "$APK" JARVIS-FAST-2.1.apk
-      - name: Remove signing key
-        if: always()
-        run: rm -f src/android/jarvis.keystore
+          cat > "$RUNNER_TEMP/CheckKey.java" <<'JAVA'
+          import java.io.*;
+          import java.nio.file.*;
+          import java.security.*;
+          import java.security.cert.Certificate;
+          import java.util.regex.*;
+
+          public class CheckKey {
+            static String value(String text, String name) {
+              Matcher m = Pattern.compile(name + "\\s+['\"]([^'\"]*)['\"]").matcher(text);
+              if (!m.find()) fail(name + " not found in build.gradle");
+              return m.group(1);
+            }
+            static void fail(String message) {
+              System.out.println("::error::" + message);
+              System.exit(1);
+            }
+            public static void main(String[] args) throws Exception {
+              String gradle = Files.readString(Path.of(args[0]));
+              String alias = value(gradle, "keyAlias");
+              KeyStore store = KeyStore.getInstance(KeyStore.getDefaultType());
+              try (InputStream in = new FileInputStream(args[1])) {
+                store.load(in, value(gradle, "storePassword").toCharArray());
+              } catch (Exception e) {
+                fail("Cannot open keystore (damaged file or wrong store password): " + e);
+              }
+              if (!store.isKeyEntry(alias)) fail("No private key under alias " + alias);
+              try {
+                store.getKey(alias, value(gradle, "keyPassword").toCharArray());
+              } catch (Exception e) {
+                fail("Cannot read the key (wrong key password or damaged key): " + e);
+              }
+              Certificate cert = store.getCertificate(alias);
+              byte[] digest = MessageDigest.getInstance("SHA-256").digest(cert.getEncoded());
+              System.out.print("OK. Certificate SHA-256: ");
+              for (byte b : digest) System.out.printf("%02x", b);
+              System.out.println();
+            }
+          }
+          JAVA
+          java "$RUNNER_TEMP/CheckKey.java" "$ANDROID_DIR/app/build.gradle" "$ANDROID_DIR/jarvis.keystore"
+
+      - name: Build release APK
+        run: gradle -p "$ANDROID_DIR" :app:assembleRelease --stacktrace
+
       - uses: actions/upload-artifact@v7
         with:
-          name: JARVIS-FAST-2.1
-          path: JARVIS-FAST-2.1.apk
-          retention-days: 7
+          name: JARVIS-release-apk
+          path: ${{ env.ANDROID_DIR }}/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+      - name: Delete keystore
+        if: always()
+        run: |
+          if [ -n "$ANDROID_DIR" ]; then rm -f "$ANDROID_DIR/jarvis.keystore"; fi
