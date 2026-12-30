@@ -1,1 +1,44 @@
-build-apk.yml.txt
+name: Build JARVIS APK
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Unpack source
+        run: unzip -q jarvis-source.zip -d src
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+      - name: Restore signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          test -n "$KEYSTORE_BASE64" || { echo "Secret KEYSTORE_BASE64 is missing"; exit 1; }
+          printf '%s' "$KEYSTORE_BASE64" | base64 -di > src/android/jarvis.keystore
+      - name: Build APK
+        run: gradle -p src/android assembleRelease -x lintVitalRelease --no-daemon
+      - name: Check signature
+        run: |
+          APK=src/android/app/build/outputs/apk/release/app-release.apk
+          SIGNER=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner
+          "$SIGNER" verify --print-certs "$APK" | tee cert.txt
+          grep -qi 2051546314af60462828cf059d9b4ea5319e9adf0463cf247d5fba4a6d675689 cert.txt
+          cp "$APK" JARVIS-FAST-2.1.apk
+      - name: Remove signing key
+        if: always()
+        run: rm -f src/android/jarvis.keystore
+      - uses: actions/upload-artifact@v7
+        with:
+          name: JARVIS-FAST-2.1
+          path: JARVIS-FAST-2.1.apk
+          retention-days: 7
